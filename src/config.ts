@@ -28,6 +28,12 @@ export interface Config {
   gumLicensePublicKey?: string;
   /** HMAC key for session cookies (secret). Verification cannot complete without it. */
   sessionSecret?: string;
+  /** Look an input up again after this long when an enabled listening service had no match. */
+  unmatchedRecheckMs: number;
+  /** Look an input up again after this long when a provider could not answer. */
+  degradedRecheckMs: number;
+  /** Provider calls for one lookup stop after this long; what was found is kept. */
+  lookupTimeoutMs: number;
 }
 
 export const DEFAULT_SUBREQUEST_LIMIT = 1000;
@@ -36,6 +42,9 @@ export const DEFAULT_BATCH_MAX_INPUTS = 20;
 export const DEFAULT_MUSICBRAINZ_MIN_INTERVAL_MS = 1100;
 export const DEFAULT_ANON_RESOLVES_PER_HOUR = 60;
 export const DEFAULT_VERIFIED_RESOLVES_PER_DAY = 2000;
+export const DEFAULT_UNMATCHED_RECHECK_SECONDS = 60 * 60;
+export const DEFAULT_DEGRADED_RECHECK_SECONDS = 30;
+export const DEFAULT_LOOKUP_TIMEOUT_MS = 20_000;
 
 /** A string-valued binding map: Worker `env`, or `process.env` in Node scripts. */
 export type ConfigSource = Record<string, unknown>;
@@ -82,6 +91,9 @@ export function loadConfig(env: ConfigSource): Config {
     verifiedResolvesPerDay: int(env, "VERIFIED_RESOLVES_PER_DAY", DEFAULT_VERIFIED_RESOLVES_PER_DAY),
     gumLicensePublicKey: str(env, "GUM_LICENSE_PUBLIC_KEY"),
     sessionSecret: str(env, "SESSION_SECRET"),
+    unmatchedRecheckMs: int(env, "UNMATCHED_RECHECK_SECONDS", DEFAULT_UNMATCHED_RECHECK_SECONDS) * 1000,
+    degradedRecheckMs: int(env, "DEGRADED_RECHECK_SECONDS", DEFAULT_DEGRADED_RECHECK_SECONDS) * 1000,
+    lookupTimeoutMs: int(env, "LOOKUP_TIMEOUT_MS", DEFAULT_LOOKUP_TIMEOUT_MS),
   };
 }
 

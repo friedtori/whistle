@@ -1,5 +1,5 @@
-import type { D1Store, RecordingRow, Store } from "./db.ts";
-import { destinationMatchesRecording, pickFuzzyMatch } from "./fuzzy.ts";
+import type { D1Store, RecordingRow, Resolution, Store } from "./db.ts";
+import { destinationMatchesRecording, pickFuzzyMatch, RELEASE_CONTEXT_CONFIDENCE, type FuzzyMatch } from "./fuzzy.ts";
 import { HttpError, canonicalUrl, parseInput } from "./ids.ts";
 import type {
   DestinationEvidence,
@@ -10,6 +10,7 @@ import type {
   Provider,
   ProviderMap,
   QueryMatchEvidence,
+  ResolutionState,
   ResolveEvidence,
   ResolveQuery,
   ResolveResponse,
@@ -32,17 +33,33 @@ const CONFIDENCE = {
 
 type IsrcOrigin = "trusted" | "fuzzy";
 
+/** Look again after this long when an enabled listening service had no match. */
+export const DEFAULT_UNMATCHED_RECHECK_MS = 60 * 60 * 1000;
+/** Look again after this long when a provider could not answer. */
+export const DEFAULT_DEGRADED_RECHECK_MS = 30 * 1000;
+
+/** Platforms a listener opens. MusicBrainz is evidence, not a destination. */
+const DESTINATIONS = PLATFORMS.filter((platform) => platform !== "musicbrainz");
+
 export interface ResolveDeps {
   db: D1Store;
   providers: ProviderMap;
   /** Reported as `evidence.commit` when set (WHISTLE_GIT_COMMIT). */
   commit?: string;
+  /** Settings that change what a lookup can find (storefront, country). */
+  cacheNamespace?: string;
+  /** Clock (ms). Injectable for tests. */
+  now?: () => number;
+  unmatchedRecheckMs?: number;
+  degradedRecheckMs?: number;
+  /** Aborts when the lookup deadline passes; provider calls stop and what was found is kept. */
+  signal?: AbortSignal;
 }
 
-interface PipelineDeps {
+interface PipelineDeps extends Omit<ResolveDeps, "db"> {
   db: Store;
-  providers: ProviderMap;
-  commit?: string;
+  /** Platforms whose provider threw during this resolve. */
+  failures: Set<Platform>;
 }
 
 type Session = PipelineDeps & { destNotes: Map<Platform, DestinationEvidence> };
@@ -51,10 +68,77 @@ type Session = PipelineDeps & { destNotes: Map<Platform, DestinationEvidence> };
  * Resolve one input. Storage goes through a per-resolve unit of work: reads
  * are served from one snapshot per recording and every write is committed in
  * a single D1 transaction before the response is built.
+ *
+ * A stored result is reused while it is current: built under the same rules
+ * and provider set, and either complete or not yet due for another look.
+ * Otherwise the pipeline runs again. It only searches platforms that have no
+ * match, so links found earlier survive a provider outage.
  */
 export async function resolveTrack(query: ResolveQuery, deps: ResolveDeps): Promise<ResolveResponse> {
   const unit = deps.db.unit();
-  return resolveInUnit(query, { ...deps, db: unit }, () => unit.commit());
+  const failures = new Set<Platform>();
+  return resolveInUnit(
+    query,
+    { ...deps, db: unit, failures, providers: trackFailures(deps.providers, failures, deps.signal) },
+    () => unit.commit(),
+  );
+}
+
+/**
+ * Records which platforms failed. The pipeline catches provider errors and
+ * moves on, so without this a provider that could not answer would be stored
+ * as "no match". Once the deadline passes, calls fail without being made.
+ */
+function trackFailures(providers: ProviderMap, failures: Set<Platform>, signal?: AbortSignal): ProviderMap {
+  return Object.fromEntries(PLATFORMS.map((platform) => {
+    const provider = providers[platform];
+    return [platform, new Proxy(provider, {
+      get(target, property, receiver) {
+        const value = Reflect.get(target, property, receiver);
+        if (typeof value !== "function" || property === "skipReason") return value;
+        return async (...args: unknown[]) => {
+          try {
+            signal?.throwIfAborted();
+            return await abortable(Promise.resolve(value.apply(receiver, args)), signal);
+          } catch (error) {
+            failures.add(platform);
+            throw error;
+          }
+        };
+      },
+    })];
+  })) as ProviderMap;
+}
+
+function abortable<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    // The call itself may have tripped the deadline before we could listen.
+    if (signal.aborted) {
+      work.catch(() => {});
+      reject(signal.reason);
+      return;
+    }
+    signal.addEventListener("abort", abort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+/** Rules and settings a stored result depends on; a change rebuilds it. */
+function resolutionVersion(deps: PipelineDeps): string {
+  return `${MATCHING_RULE_VERSION}|${deps.cacheNamespace ?? ""}`;
+}
+
+function enabledProviders(providers: ProviderMap): string {
+  return PLATFORMS.filter((platform) => providers[platform].enabled).join(",");
+}
+
+function resolutionState(resolution: Pick<Resolution, "status" | "expires_at">): ResolutionState {
+  return {
+    status: resolution.status,
+    expires_at: resolution.expires_at == null ? null : new Date(resolution.expires_at).toISOString(),
+  };
 }
 
 async function resolveInUnit(
@@ -64,23 +148,47 @@ async function resolveInUnit(
 ): Promise<ResolveResponse> {
   const parsed = parseInput(query);
   const session: Session = { ...deps, destNotes: new Map() };
-  const cached = await deps.db.findRecordingByIdentifier(parsed.kind, parsed.value);
-  if (cached) {
-    return await present(deps.db, cached, true, {
-      providers: deps.providers,
-      commit: deps.commit,
-      recordingReused: true,
-      reuseVia: "input_cache",
-      queryMatch: queryMatchFromRecording(deps.db, cached, parsed.kind),
-    });
+  const now = deps.now ? deps.now() : Date.now();
+  const version = resolutionVersion(deps);
+  const providerSet = enabledProviders(deps.providers);
+  const stored = await deps.db.lookupInput(parsed.kind, parsed.value, version);
+  const prior = stored.resolution;
+  if (
+    prior &&
+    prior.version === version &&
+    prior.providers === providerSet &&
+    (prior.expires_at == null || prior.expires_at > now)
+  ) {
+    const cached = await deps.db.findRecordingById(prior.recording_id);
+    if (cached) {
+      return {
+        ...(await present(deps.db, cached, true, {
+          providers: deps.providers,
+          commit: deps.commit,
+          recordingReused: true,
+          reuseVia: "input_cache",
+          queryMatch: queryMatchFromRecording(deps.db, cached, parsed.kind),
+        })),
+        resolution: resolutionState(prior),
+      };
+    }
   }
+  // A recording last built under other rules, or stored before results
+  // carried their rules, is rebuilt: its links are dropped so every platform
+  // is judged again. A result that is only due for another look keeps them.
+  const outdated = new Set<string>();
+  if (prior && prior.version !== version) outdated.add(prior.recording_id);
+  if (stored.owner && !stored.owner.current) outdated.add(stored.owner.recordingId);
+  for (const recordingId of outdated) await deps.db.resetRecording(recordingId);
 
   let source: TrackHit | null = null;
   let fuzzyScore: number | undefined;
+  let bootstrapMethod: FuzzyMatch["method"] | undefined;
   if (parsed.kind === "query") {
     const picked = await bootstrapFromSearch(parsed, deps.providers);
     source = picked?.hit ?? null;
     fuzzyScore = picked?.confidence;
+    bootstrapMethod = picked?.method;
   } else {
     source = await fetchSource(
       { kind: parsed.kind, value: parsed.value, url: parsed.url },
@@ -88,6 +196,12 @@ async function resolveInUnit(
     );
   }
   if (!source) {
+    if (deps.signal?.aborted) {
+      throw new HttpError(504, "lookup_timeout", "Lookup deadline exceeded");
+    }
+    if (deps.failures.size > 0) {
+      throw new HttpError(503, "provider_unavailable", "Providers are temporarily unavailable; retry later");
+    }
     throw new HttpError(
       404,
       "not_found",
@@ -101,17 +215,17 @@ async function resolveInUnit(
   const found = await findOrCreateRecording(deps.db, source, originConfidence);
   const recording = found.recording;
   await deps.db.addIdentifier(recording.id, parsed.kind, parsed.value);
-  const sourceMethod = methodForSource(parsed.kind, source);
+  const sourceMethod = bootstrapMethod ?? methodForSource(parsed.kind, source);
   const sourceConfidence =
     parsed.kind === "query" ? fuzzyScore : parsed.kind === source.platform ? 1 : undefined;
   await rememberHit(deps.db, recording.id, source, sourceMethod, sourceConfidence);
-  noteDestination(session, source, true, sourceMethod, sourceConfidence ?? (sourceMethod === "fuzzy" ? fuzzyScore : undefined));
+  noteDestination(session, source, true, sourceMethod, sourceConfidence ?? (isFuzzyMethod(sourceMethod) ? fuzzyScore : undefined));
 
   const isrcs = new IsrcBag();
   if (parsed.kind === "isrc") isrcs.add([parsed.value], "trusted");
   isrcs.add(
     collectIsrcs(source),
-    sourceMethod === "fuzzy" || parsed.kind === "query" ? "fuzzy" : "trusted",
+    isFuzzyMethod(sourceMethod) || parsed.kind === "query" ? "fuzzy" : "trusted",
   );
   for (const isrc of isrcs.trusted()) await deps.db.addIdentifier(recording.id, "isrc", isrc);
 
@@ -123,20 +237,45 @@ async function resolveInUnit(
   await runSpotifyLast(session, recording.id, isrcs, source, triedIsrcs);
   await fillUnmatched(session, recording.id);
 
+  const unmatched = new Set(
+    (await deps.db.listLinks(recording.id)).filter((link) => link.unmatched).map((link) => link.platform),
+  );
+  const missing = DESTINATIONS.some((platform) => unmatched.has(platform) && deps.providers[platform].enabled);
+  // A failure matters only where it could have changed the answer: on a
+  // platform left unmatched, or on MusicBrainz while a destination is missing.
+  const degraded = [...deps.failures].some((platform) =>
+    platform === "musicbrainz" ? missing : unmatched.has(platform),
+  );
+  const resolution: Resolution = {
+    recording_id: recording.id,
+    version,
+    providers: providerSet,
+    status: degraded ? "degraded" : "complete",
+    expires_at: degraded
+      ? now + (deps.degradedRecheckMs ?? DEFAULT_DEGRADED_RECHECK_MS)
+      : missing
+        ? now + (deps.unmatchedRecheckMs ?? DEFAULT_UNMATCHED_RECHECK_MS)
+        : null,
+  };
+  await deps.db.saveResolution({ ...resolution, kind: parsed.kind, value: parsed.value, resolved_at: now });
+
   await commit();
   const latest = (await deps.db.findRecordingById(recording.id))!;
-  return await present(deps.db, latest, false, {
-    providers: deps.providers,
-    commit: deps.commit,
-    recordingReused: found.reused,
-    reuseVia: found.reuseVia,
-    source,
-    queryMatch: {
-      method: sourceMethod,
-      confidence: sourceConfidence ?? originConfidence,
-    },
-    destNotes: session.destNotes,
-  });
+  return {
+    ...(await present(deps.db, latest, false, {
+      providers: deps.providers,
+      commit: deps.commit,
+      recordingReused: found.reused,
+      reuseVia: found.reuseVia,
+      source,
+      queryMatch: {
+        method: sourceMethod,
+        confidence: sourceConfidence ?? originConfidence,
+      },
+      destNotes: session.destNotes,
+    })),
+    resolution: resolutionState(resolution),
+  };
 }
 
 async function fetchSource(
@@ -243,14 +382,19 @@ async function rememberHit(
     await db.addIdentifier(recordingId, "musicbrainz", hit.id);
     await db.updateRecording(recordingId, { mbid: hit.id });
   }
-  if (method !== "fuzzy" && method !== "isrc_from_fuzzy") {
+  if (!isFuzzyMethod(method) && method !== "isrc_from_fuzzy") {
     for (const isrc of collectIsrcs(hit)) {
       await db.addIdentifier(recordingId, "isrc", isrc);
     }
   }
   if (hit.mbid) await db.updateRecording(recordingId, { mbid: hit.mbid });
   const resolvedConfidence =
-    confidence ?? (method === "fuzzy" ? 0.65 : CONFIDENCE[method as keyof typeof CONFIDENCE] ?? 0.9);
+    confidence ??
+    (method === "release_context"
+      ? RELEASE_CONTEXT_CONFIDENCE
+      : method === "fuzzy"
+        ? 0.65
+        : CONFIDENCE[method as keyof typeof CONFIDENCE] ?? 0.9);
   await db.upsertLink({
     recordingId,
     platform: hit.platform,
@@ -260,6 +404,11 @@ async function rememberHit(
     method,
     unmatched: false,
   });
+}
+
+/** Title/credit matches: no identifier backs them, so their ISRCs are not trusted. */
+function isFuzzyMethod(method: MatchMethod | null | undefined): boolean {
+  return method === "fuzzy" || method === "release_context";
 }
 
 function methodForSource(kind: IdentifierKind, source: TrackHit): MatchMethod {
@@ -273,7 +422,7 @@ function methodForSource(kind: IdentifierKind, source: TrackHit): MatchMethod {
 async function bootstrapFromSearch(
   parsed: { artist?: string; title?: string; album?: string; duration_ms?: number },
   providers: ProviderMap,
-): Promise<{ hit: TrackHit; confidence: number } | null> {
+): Promise<FuzzyMatch | null> {
   const artist = parsed.artist?.trim() ?? "";
   const title = parsed.title?.trim() ?? "";
   const album = parsed.album?.trim() || undefined;
@@ -343,7 +492,7 @@ async function runMbStage(
   // hop keeps that provenance; otherwise its sibling ISRCs would be laundered
   // into trusted ISRCs and surface as `method: "isrc"` at 0.98.
   const mbLink = (await deps.db.listLinks(recordingId)).find((link) => link.platform === "musicbrainz" && !link.unmatched);
-  const mbLinkFuzzy = mbLink?.method === "fuzzy" || mbLink?.method === "isrc_from_fuzzy";
+  const mbLinkFuzzy = isFuzzyMethod(mbLink?.method) || mbLink?.method === "isrc_from_fuzzy";
   let mbOrigin: IsrcOrigin | null = mbid ? (mbLinkFuzzy ? "fuzzy" : "trusted") : null;
 
   if (!mbid) {
@@ -379,7 +528,7 @@ async function runMbStage(
           pickFuzzyMatch(mbProbe, candidates) !== null,
       });
       const picked = pickFuzzyMatch(mbProbe, hits);
-      if (picked && await acceptDestinationHit(deps, recordingId, picked.hit, "fuzzy", picked.confidence)) {
+      if (picked && await acceptDestinationHit(deps, recordingId, picked.hit, picked.method, picked.confidence)) {
         isrcs.add(collectIsrcs(picked.hit), "fuzzy");
         mbid = picked.hit.mbid ?? picked.hit.id;
         mbOrigin = "fuzzy";
@@ -452,26 +601,36 @@ async function runFuzzyStage(deps: Session, recordingId: string, source: TrackHi
     album: source.album,
     artists,
   };
+  // These searches share one probe and learn nothing from each other, so they
+  // run together. Results are applied in stage order, so which search finishes
+  // first cannot change identifier order or which provider supplies the MBID.
+  const pending: Platform[] = [];
   for (const platform of FUZZY_STAGE) {
     if (await hasMatch(deps.db, recordingId, platform)) continue;
-    const provider = deps.providers[platform];
-    if (!provider.enabled) continue;
+    if (deps.providers[platform].enabled) pending.push(platform);
+  }
+  const searches = await Promise.all(pending.map(async (platform) => {
     try {
-      const hits = await provider.search({
+      return await deps.providers[platform].search({
         title: probe.title,
         artists,
         duration_ms: probe.duration_ms,
         acceptHits: (candidates) =>
           pickFuzzyMatch(probe, candidates) !== null,
       });
-      const picked = pickFuzzyMatch(probe, hits);
-      if (picked) {
-        await acceptDestinationHit(deps, recordingId, picked.hit, "fuzzy", picked.confidence);
-      } else {
-        await noteContradictoryHits(deps, recordingId, platform, hits);
-      }
     } catch (err) {
       warn(platform, "search", err);
+      return null;
+    }
+  }));
+  for (const [index, platform] of pending.entries()) {
+    const hits = searches[index];
+    if (!hits) continue;
+    const picked = pickFuzzyMatch(probe, hits);
+    if (picked) {
+      await acceptDestinationHit(deps, recordingId, picked.hit, picked.method, picked.confidence);
+    } else {
+      await noteContradictoryHits(deps, recordingId, platform, hits);
     }
   }
 }
@@ -516,7 +675,7 @@ async function runSpotifyLast(
     });
     const picked = pickFuzzyMatch(probe, hits);
     if (picked) {
-      await acceptDestinationHit(deps, recordingId, picked.hit, "fuzzy", picked.confidence);
+      await acceptDestinationHit(deps, recordingId, picked.hit, picked.method, picked.confidence);
     } else {
       await noteContradictoryHits(deps, recordingId, "spotify", hits);
     }
@@ -540,7 +699,13 @@ async function fillUnmatched(deps: Session, recordingId: string): Promise<void> 
       confidence: 0,
       method: null,
       unmatched: true,
-      skip_reason: provider.skipReason?.() ?? (provider.enabled ? "unmatched" : "credentials_missing"),
+      skip_reason:
+        provider.skipReason?.() ??
+        (!provider.enabled
+          ? "credentials_missing"
+          : deps.failures.has(platform)
+            ? "provider_unavailable"
+            : "unmatched"),
     });
   }
 }
@@ -618,7 +783,7 @@ async function acceptDestinationHit(
   confidence?: number,
 ): Promise<boolean> {
   const recording = (await deps.db.findRecordingById(recordingId))!;
-  if (!destinationMatchesRecording(recording, hit)) {
+  if (!destinationMatchesRecording(recording, hit, { sameRelease: method === "release_context" })) {
     noteDestination(deps, hit, false, method, 0, "destination_mismatch");
     await markUnmatched(deps.db, recordingId, hit.platform, "destination_mismatch");
     return false;
@@ -832,7 +997,7 @@ async function recordingConfidence(db: Store, recording: RecordingRow): Promise<
   const identifiers = await db.listIdentifiers(recording.id);
   const links = await db.listLinks(recording.id);
   if (identifiers.some((id) => id.kind === "query")) {
-    const fuzzy = links.find((link) => link.method === "fuzzy" && !link.unmatched);
+    const fuzzy = links.find((link) => isFuzzyMethod(link.method) && !link.unmatched);
     return fuzzy?.confidence ?? 0.65;
   }
   const direct = identifiers.some(

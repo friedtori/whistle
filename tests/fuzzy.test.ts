@@ -14,6 +14,58 @@ import { hit } from "./helpers.ts";
 describe("fuzzy acceptance gates", () => {
   const studio = { artists: ["The Weeknd"], title: "Blinding Lights", duration_ms: 200_040 };
 
+  it.each([
+    [["Ela Minus"], ["Ela Minus & Nick León"]],
+    [["Nick León"], ["Nick León, Lavurn & Guest"]],
+    [["Mira Vale feat. Guest Star"], ["Mira Vale", "Guest Star"]],
+    [["Mira Vale", "Guest Star"], ["Guest Star & Mira Vale"]],
+    [["Earth, Wind & Fire"], ["Earth, Wind & Fire"]],
+  ])("accepts equivalent artist credit formats %j / %j", (artists, other) => {
+    expect(evaluateFuzzy({ ...studio, artists }, { ...studio, artists: other }).accepted).toBe(true);
+  });
+
+  it("handles a source joint credit moved into a featured title credit", () => {
+    expect(evaluateFuzzy(
+      { ...studio, artists: ["Joe Goddard and Glyn"] },
+      { ...studio, artists: ["Joe Goddard"], title: "Blinding Lights (feat. Glyn)" },
+    ).accepted).toBe(true);
+  });
+
+  it("does not accept different leads sharing a featured guest", () => {
+    expect(evaluateFuzzy(
+      { ...studio, artists: ["Mira Vale feat. Guest Star"] },
+      { ...studio, artists: ["Other Artist & Guest Star"] },
+    )).toMatchObject({ accepted: false, reason: "artist" });
+  });
+
+  it.each([
+    ["Bonobo - Drift (Official Video)", "Drift", "Bonobo"],
+    ["PT001 B2 John Manhard - But My Name Is Not Bruce", "But My Name Is Not Bruce", "John Manhard"],
+    ["Golden dome - Original Mix", "Golden Dome", "Oscar Mulero"],
+  ])("accepts narrow presentation wrappers: %s", (title, other, artist) => {
+    expect(evaluateFuzzy(
+      { ...studio, title, artists: [artist] }, { ...studio, title: other, artists: [artist] },
+    ).accepted).toBe(true);
+  });
+
+  it.each([
+    ["Spin Spin Sugar", "Spin Spin Sugar (Armand's Dark Garage Mix)"],
+    ["Song", "Song (Mixed)"],
+    ["Song (Alpha Mix)", "Song (Beta Mix)"],
+    ["Wrong Artist - Song (Official Video)", "Song"],
+  ])("retains meaningful version and title differences: %s / %s", (title, other) => {
+    expect(evaluateFuzzy({ ...studio, title }, { ...studio, title: other }).accepted).toBe(false);
+  });
+
+  it("reads 'mix' as a version in a title but not in an album name or URL", () => {
+    const recording = { title: "Song", artists: ["Artist"], duration_ms: 200_000 };
+    const onCompilation = { ...recording, album: "Summer Mix 2019", url: "https://example.com/album/summer-mix-2019/1" };
+    expect(destinationMatchesRecording(recording, onCompilation)).toBe(true);
+    expect(evaluateFuzzy(recording, onCompilation).accepted).toBe(true);
+    expect(destinationMatchesRecording(recording, { ...recording, title: "Song (Extended Mix)" })).toBe(false);
+    expect(destinationMatchesRecording(recording, { ...recording, title: "Song (Original Mix)" })).toBe(true);
+  });
+
   it.each(["Purple Rain", "Lights", "Blinding Lights Again"])(
     "rejects an unrelated or partial title: %s", (title) => {
       expect(evaluateFuzzy(studio, { ...studio, title })).toMatchObject({
@@ -314,5 +366,44 @@ describe("reconciled gates (PR #5 on main@c26f802)", () => {
     expect(
       evaluateFuzzy({ ...recording, title: "HandsOn" }, { ...recording, title: "Hands On" }).accepted,
     ).toBe(true);
+  });
+});
+
+describe("same-release recovery", () => {
+  const source = { title: "Homesick", artists: ["A Day To Remember"], duration_ms: 248000, album: "Homesick (Special Edition)" };
+  const acoustic = hit("apple", { ...source, title: "Homesick (Acoustic)", duration_ms: 247640 });
+  it("recovers an omitted qualifier with explicit provenance", () => {
+    expect(pickFuzzyMatch(source, [acoustic])).toMatchObject({ method: "release_context", confidence: 0.75 });
+  });
+  it("allows punctuation and case changes in release names", () => {
+    expect(pickFuzzyMatch(source, [{ ...acoustic, album: "HOMESICK - Special Edition" }])?.method).toBe("release_context");
+  });
+  it("recovers missing detail on a mixed track", () => {
+    const mixed = { ...source, title: "I Won't 1 - Mixed" };
+    expect(pickFuzzyMatch(mixed, [{ ...acoustic, title: "I Won't 1 (NYC Version, Mixed)" }])?.method).toBe("release_context");
+  });
+  it.each([
+    { album: null }, { album: "Homesick" }, { album: "Homesick (Deluxe Edition)" },
+    { artists: ["Other Artist"] }, { duration_ms: 251000 },
+    { title: "Homesick (2024 Remaster)" }, { title: "Another Song (Acoustic)" }, { title: "Homesick (Arbitrary Subtitle)" },
+  ])("rejects insufficient release evidence: %j", (override) => {
+    expect(pickFuzzyMatch(source, [{ ...acoustic, ...override }])).toBeNull();
+  });
+  it.each(["Homesick (Live)", "Homesick (Original Mix)", "Homesick (Studio)", "Homesick (Alpha Remix)"])("preserves an explicit source version: %s", (title) => {
+    expect(pickFuzzyMatch({ ...source, title }, [acoustic])).toBeNull();
+  });
+  it("abstains when two versions on the release fit", () => {
+    expect(pickFuzzyMatch(source, [acoustic, { ...acoustic, id: "other", title: "Homesick (Live)" }])).toBeNull();
+  });
+  it("does not merge distinct IDs without identity evidence", () => {
+    expect(pickFuzzyMatch(source, [{ ...acoustic, isrc: null }, { ...acoustic, id: "other", isrc: null }])).toBeNull();
+  });
+  it("retains ordinary matches ahead of recovery", () => {
+    expect(pickFuzzyMatch(source, [acoustic, { ...acoustic, title: source.title, id: "studio" }])).toMatchObject({ method: "fuzzy", hit: { id: "studio" } });
+  });
+  it("passes the destination check only as a same-release hop", () => {
+    expect(destinationMatchesRecording(source, acoustic)).toBe(false);
+    expect(destinationMatchesRecording(source, acoustic, { sameRelease: true })).toBe(true);
+    expect(destinationMatchesRecording(source, { ...acoustic, artists: ["Other Artist"] }, { sameRelease: true })).toBe(false);
   });
 });

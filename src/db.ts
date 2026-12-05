@@ -6,6 +6,7 @@ import type {
   Platform,
   PlatformLink,
   Recording,
+  ResolutionStatus,
 } from "./types.ts";
 import { newId } from "./ids.ts";
 import type { SubrequestBudget } from "./http.ts";
@@ -35,6 +36,31 @@ export interface CorrectionInput {
   reason: "wrong" | "missing";
 }
 
+/** Stored state of one resolved input (see migrations/0003_resolutions.sql). */
+export interface Resolution {
+  recording_id: string;
+  version: string;
+  providers: string;
+  status: ResolutionStatus;
+  /** ms since epoch; null = keep until the rules or provider set change. */
+  expires_at: number | null;
+}
+
+export interface SaveResolutionInput extends Resolution {
+  kind: IdentifierKind;
+  value: string;
+  resolved_at: number;
+}
+
+export interface InputLookup {
+  resolution: Resolution | null;
+  /**
+   * Recording that owns this input as an identifier. `current` is false when
+   * no input has resolved to it under `version`: its links predate the rules.
+   */
+  owner: { recordingId: string; current: boolean } | null;
+}
+
 export type RecordingPatch = Partial<Pick<Recording, "title" | "artists" | "duration_ms" | "mbid">>;
 
 export type NewRecording = Omit<Recording, "id"> & { id?: string; origin_confidence?: number | null };
@@ -53,6 +79,12 @@ export interface Store {
   listLinks(recordingId: string): Promise<PlatformLink[]>;
   upsertLink(input: UpsertLinkInput): Promise<PlatformLink>;
   createCorrection(input: CorrectionInput): Promise<Correction>;
+  /** Resolution row and identifier owner for one input, in one round trip. */
+  lookupInput(kind: IdentifierKind, value: string, version: string): Promise<InputLookup>;
+  /** Record this input's result and bring the recording's other inputs (same rules) in step. */
+  saveResolution(input: SaveResolutionInput): Promise<void>;
+  /** Forget a recording's links and resolutions so it is rebuilt under the current rules. */
+  resetRecording(recordingId: string): Promise<void>;
 }
 
 interface LinkRow {
@@ -108,6 +140,28 @@ const SQL = {
       unmatched = excluded.unmatched,
       skip_reason = excluded.skip_reason
     WHERE platform_links.unmatched = 1`,
+  resolutionFor: `SELECT recording_id, version, providers, status, expires_at
+    FROM resolutions WHERE kind = ? AND value = ?`,
+  identifierOwner: `SELECT i.recording_id,
+      (SELECT COUNT(*) FROM resolutions s WHERE s.recording_id = i.recording_id AND s.version = ?) AS current
+    FROM identifiers i WHERE i.kind = ? AND i.value = ?`,
+  upsertResolution: `INSERT INTO resolutions
+    (kind, value, recording_id, version, providers, status, expires_at, resolved_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(kind, value) DO UPDATE SET
+      recording_id = excluded.recording_id,
+      version = excluded.version,
+      providers = excluded.providers,
+      status = excluded.status,
+      expires_at = excluded.expires_at,
+      resolved_at = excluded.resolved_at`,
+  // Links belong to the recording, so every input that selected it under the
+  // same rules shares the new state.
+  syncResolutions: `UPDATE resolutions
+    SET providers = ?, status = ?, expires_at = ?, resolved_at = ?
+    WHERE recording_id = ? AND version = ?`,
+  deleteLinks: "DELETE FROM platform_links WHERE recording_id = ?",
+  deleteResolutions: "DELETE FROM resolutions WHERE recording_id = ?",
   insertCorrection: `INSERT INTO corrections (id, link_id, recording_id, platform, reason, submitted_at, status)
     VALUES (?, ?, ?, ?, ?, ?, 'pending')`,
 } as const;
@@ -233,6 +287,33 @@ class Statements {
         link.unmatched ? 1 : 0,
         link.skip_reason,
       );
+  }
+
+  saveResolution(input: SaveResolutionInput): D1PreparedStatement[] {
+    return [
+      this.db
+        .prepare(SQL.upsertResolution)
+        .bind(
+          input.kind,
+          input.value,
+          input.recording_id,
+          input.version,
+          input.providers,
+          input.status,
+          input.expires_at,
+          input.resolved_at,
+        ),
+      this.db
+        .prepare(SQL.syncResolutions)
+        .bind(input.providers, input.status, input.expires_at, input.resolved_at, input.recording_id, input.version),
+    ];
+  }
+
+  resetRecording(recordingId: string): D1PreparedStatement[] {
+    return [
+      this.db.prepare(SQL.deleteLinks).bind(recordingId),
+      this.db.prepare(SQL.deleteResolutions).bind(recordingId),
+    ];
   }
 }
 
@@ -379,6 +460,38 @@ export class D1Store implements Store {
     };
   }
 
+  async lookupInput(kind: IdentifierKind, value: string, version: string): Promise<InputLookup> {
+    this.charge();
+    const [resolution, owner] = await this.db.batch([
+      this.db.prepare(SQL.resolutionFor).bind(kind, value),
+      this.db.prepare(SQL.identifierOwner).bind(version, kind, value),
+    ]);
+    const row = (resolution.results as unknown as Resolution[])[0];
+    const ownerRow = (owner.results as unknown as Array<{ recording_id: string; current: number }>)[0];
+    return {
+      resolution: row
+        ? {
+            recording_id: String(row.recording_id),
+            version: String(row.version),
+            providers: String(row.providers),
+            status: row.status,
+            expires_at: row.expires_at == null ? null : Number(row.expires_at),
+          }
+        : null,
+      owner: ownerRow
+        ? { recordingId: String(ownerRow.recording_id), current: Number(ownerRow.current) > 0 }
+        : null,
+    };
+  }
+
+  async saveResolution(input: SaveResolutionInput): Promise<void> {
+    await this.run(this.stmts.saveResolution(input));
+  }
+
+  async resetRecording(recordingId: string): Promise<void> {
+    await this.run(this.stmts.resetRecording(recordingId));
+  }
+
   /** Execute statements atomically in one round trip. */
   async run(statements: D1PreparedStatement[]): Promise<void> {
     if (statements.length === 0) return;
@@ -517,6 +630,20 @@ export class ResolveUnit implements Store {
 
   createCorrection(input: CorrectionInput): Promise<Correction> {
     return this.base.createCorrection(input);
+  }
+
+  lookupInput(kind: IdentifierKind, value: string, version: string): Promise<InputLookup> {
+    return this.base.lookupInput(kind, value, version);
+  }
+
+  async saveResolution(input: SaveResolutionInput): Promise<void> {
+    this.pending.push(...this.stmts.saveResolution(input));
+  }
+
+  async resetRecording(recordingId: string): Promise<void> {
+    if (!(await this.ensureLoaded(recordingId))) return;
+    this.links.set(recordingId, []);
+    this.pending.push(...this.stmts.resetRecording(recordingId));
   }
 
   /** Number of writes waiting for `commit()`. */

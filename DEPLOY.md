@@ -42,7 +42,7 @@ npx wrangler deploy
 
 This uploads the Worker, creates the `MusicBrainzGate` Durable Object class (migration tag `v1`), and attaches the custom domain `whistle.typetenor.com`. `workers.dev` and preview URLs stay disabled (`workers_dev: false`, `preview_urls: false`), so the Worker is reachable only through the zone, behind its WAF and rate-limiting rules.
 
-`migrations/0002_verification.sql` (nonces and quota counters) is applied in step 2 along with `0001`.
+`migrations/0002_verification.sql` (nonces and quota counters) and `migrations/0003_resolutions.sql` (stored-result state) are applied in step 2 along with `0001`. Recordings stored before `0003` have no resolution row; each is rebuilt the first time one of its inputs is looked up again.
 
 Without secrets the Worker already resolves through Deezer and MusicBrainz. Apple uses the public iTunes lookup, and Tidal, Spotify and YouTube Music are skipped.
 

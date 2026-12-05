@@ -28,6 +28,20 @@ function setup(doc: unknown, status = 200) {
 }
 
 describe("TIDAL catalog transport", () => {
+  it.each([
+    ["Spin Spin Sugar", "Armand's Dark Garage Mix", "Spin Spin Sugar (Armand's Dark Garage Mix)"],
+    ["I Won't 1", "NYC Version, Mixed", "I Won't 1 (NYC Version, Mixed)"],
+    ["Song (Alpha Remix)", "Alpha Remix", "Song (Alpha Remix)"],
+    ["Song", null, "Song"],
+  ])("preserves the separate version field: %s / %s", async (title, version, expected) => {
+    const resource = track("1");
+    const { provider } = setup({
+      data: [{ relationships: { tracks: { data: [ref("1")] } } }],
+      included: [{ ...resource, attributes: { ...resource.attributes, title, version } }, artist],
+    });
+    expect((await provider.search(query))[0].title).toBe(expected);
+  });
+
   it("uses collection search with encoded filters and preserves array response ranking", async () => {
     const { provider, calls } = setup({
       data: [{ type: "searchResults", id: "search", relationships: { tracks: { data: [ref("2"), ref("1"), ref("2")] } } }],
@@ -40,7 +54,7 @@ describe("TIDAL catalog transport", () => {
     expect(search.url.pathname).toBe("/v2/searchResults");
     expect(search.url.searchParams.get("filter[query]")).toBe(`${query.artists[0]} ${query.title}`);
     expect(search.url.searchParams.get("countryCode")).toBe("GB");
-    expect(search.url.searchParams.get("include")).toBe("tracks,tracks.artists");
+    expect(search.url.searchParams.get("include")).toBe("tracks,tracks.artists,tracks.albums");
     expect(search.init?.headers).toMatchObject({ Authorization: "Bearer test-bearer" });
     await provider.search(query);
     expect(calls.filter((call) => call.url.hostname === "auth.tidal.com")).toHaveLength(1);
@@ -91,4 +105,17 @@ describe("TIDAL catalog transport", () => {
     const auth = first.calls[0].init?.headers as Record<string, string>;
     expect(auth.Authorization).toBe(`Basic ${btoa("test:test")}`);
   });
+});
+
+it("reads only the linked album for search, ID, and ISRC results", async () => {
+  const resource = { ...track("1"), relationships: { ...track("1").relationships, albums: { data: [{ type: "albums", id: "release" }] } } };
+  const { provider, calls } = setup({ data: [resource], included: [artist,
+    { type: "albums", id: "other", attributes: { title: "Wrong Album" } },
+    { type: "albums", id: "release", attributes: { title: "Same Release" } }, resource,
+  ] });
+  expect((await provider.getById("1"))?.album).toBe("Same Release");
+  expect((await provider.getByIsrc("USUG11904206"))?.album).toBe("Same Release");
+  expect((await provider.search(query))[0].album).toBe("Same Release");
+  expect(calls[1].url.searchParams.get("include")).toBe("artists,albums");
+  expect(calls[2].url.searchParams.get("include")).toBe("artists,albums");
 });

@@ -1,4 +1,4 @@
-import { asString, basicAuth, type HttpJson } from "../http.ts";
+import { asString, basicAuth, ProviderUnavailableError, type HttpJson } from "../http.ts";
 
 interface TokenState {
   accessToken: string;
@@ -32,7 +32,8 @@ export async function clientCredentialsToken(
       body: "grant_type=client_credentials",
     });
     const access = asString(res.json?.access_token);
-    if (!access) return null;
+    // Credentials are configured, so no token is a failure, never "no result".
+    if (!access) throw new ProviderUnavailableError(res.status);
     tokens.set(key, {
       accessToken: access,
       expiresAt: Date.now() + (res.json?.expires_in ?? 3600) * 1000,
