@@ -1,5 +1,17 @@
 # Match correctness — archive vs current rules
 
+## Credits and same-release recovery (rule `2026-12-04.credits-release-context.1`)
+
+Three named cases return to PR #5's intended outcome. The fuzzy acceptance gates from the reconciliation below are unchanged; these come from two additions that sit beside them.
+
+| Case | Reconciled (rule .3) | Now | Why |
+| --- | --- | --- | --- |
+| thicc (album = remix) | reject acapella, remix, and both | reject acapella-only; **accept** remix (`release_context`, 0.75), alone or beside the acapella | the query's album is the remix release and exactly one track on it fits |
+| Sneaker Pimps / Spin Spin Sugar / Becoming Remixed / 543000 | reject (`title`, 2/7) | **accept** Armand's Dark Garage Mix (`release_context`); without the album the bare title still 404s | same release, credits and duration identify the one mix |
+| Featured-artist query `Ariana Grande feat. Iggy Azalea` | reject (`artist`, 0.5 < 0.8) | **accept**; `Someone Else feat. Iggy Azalea` still rejects | credit formats are read; lead credits must still agree |
+
+Not re-run against the seed archive: `named-replay-reconciled.json` is still the rule `.3` output.
+
 ## Reconciled with main@c26f802 (rule `2026-11-03.identity-destination.3`)
 
 PR #5 was written against main@ecf605b. main later gained c26f802 (“Tighten fuzzy matching and fix TIDAL catalog search”), which raised the fuzzy title gate to 0.8, added a 0.8 primary-artist gate, removed the substring-title bonus, kept parentheses in title similarity, required version-bearing titles to agree, added `demo`/`session` families, and stated that cross-script transliteration is not implemented. Where the two disagree on a **fuzzy acceptance** gate, main’s gate wins. PR #5’s destination contradiction check, recording-reuse guard, URL/album version scan, `acapella` family, collapsed titles, dual confidence and evidence are kept on top.

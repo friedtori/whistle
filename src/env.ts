@@ -17,6 +17,9 @@ export interface Env {
   ANON_RESOLVES_PER_HOUR?: string;
   VERIFIED_RESOLVES_PER_DAY?: string;
   GUM_LICENSE_PUBLIC_KEY?: string;
+  UNMATCHED_RECHECK_SECONDS?: string;
+  DEGRADED_RECHECK_SECONDS?: string;
+  LOOKUP_TIMEOUT_MS?: string;
 
   // secrets (wrangler secret put)
   APPLE_MUSIC_TOKEN?: string;

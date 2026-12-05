@@ -57,7 +57,8 @@ export class SubrequestBudget {
 
 export const BUDGET_EXHAUSTED = "subrequest_budget_exhausted";
 
-export function createHttpJson(budget?: SubrequestBudget): HttpJson {
+/** `deadline` aborts every request made through the returned function (the lookup deadline). */
+export function createHttpJson(budget?: SubrequestBudget, deadline?: AbortSignal): HttpJson {
   return async function request<T>(
     url: string,
     init: RequestInit & { timeoutMs?: number } = {},
@@ -66,7 +67,8 @@ export function createHttpJson(budget?: SubrequestBudget): HttpJson {
       return { ok: false, status: 0, json: null, text: BUDGET_EXHAUSTED };
     }
     const { timeoutMs = 8000, ...rest } = init;
-    const signal = rest.signal ?? AbortSignal.timeout(timeoutMs);
+    const own = rest.signal ?? AbortSignal.timeout(timeoutMs);
+    const signal = deadline ? AbortSignal.any([own, deadline]) : own;
     try {
       const res = await fetch(url, { ...rest, signal });
       const text = await res.text();
@@ -84,6 +86,41 @@ export function createHttpJson(budget?: SubrequestBudget): HttpJson {
       return { ok: false, status: 0, json: null, text: message };
     }
   };
+}
+
+/**
+ * A provider could not answer: auth, quota, transport, a malformed body, a
+ * busy MusicBrainz gate or a spent subrequest budget. None of these is
+ * evidence that a recording is absent from the catalog. Transport details stay
+ * out of the message because URLs can contain API keys.
+ */
+export class ProviderUnavailableError extends Error {
+  constructor(readonly status: number = 0) {
+    super(status ? `Provider request failed (${status})` : "Provider request failed");
+    this.name = "ProviderUnavailableError";
+  }
+}
+
+/**
+ * Separates catalog absence from provider failure. A 404 is absence (the
+ * provider answered: no such item). Any other non-2xx status, an empty or
+ * unparseable body, or an error envelope throws `ProviderUnavailableError`.
+ * `passStatuses` lets a caller inspect specific statuses itself.
+ */
+export function checkedResponse<T>(response: JsonResponse<T>, passStatuses: number[] = []): JsonResponse<T> {
+  if (response.status === 404) return { ...response, ok: false, json: null };
+  if (passStatuses.includes(response.status)) return response;
+  if (!response.ok || response.json == null) throw new ProviderUnavailableError(response.status);
+  const body = response.json as Record<string, unknown>;
+  if (body.error || (Array.isArray(body.errors) && body.errors.length)) {
+    throw new ProviderUnavailableError(response.status);
+  }
+  return response;
+}
+
+export function checkedHttp(request: HttpJson, passStatuses: number[] = []): HttpJson {
+  return async <T>(url: string, init?: RequestInit & { timeoutMs?: number }) =>
+    checkedResponse(await request<T>(url, init), passStatuses);
 }
 
 /** Unbudgeted request helper (Node scripts, tests). */

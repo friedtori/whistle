@@ -134,7 +134,7 @@ export type ProviderMap = {
   ytm: Provider;
 };
 
-export const MATCHING_RULE_VERSION = "2026-11-03.identity-destination.3";
+export const MATCHING_RULE_VERSION = "2026-12-04.credits-release-context.1";
 
 export type ReuseVia = "input_cache" | "isrc" | "mbid" | "platform_id" | null;
 
@@ -181,7 +181,20 @@ export interface ResolveEvidence {
   credentials_skipped: number;
 }
 
+export type ResolutionStatus = "complete" | "degraded";
+
+/**
+ * How far to trust a stored result. `degraded` means a provider could not
+ * answer, so an unmatched link may only be an outage. `expires_at` is when the
+ * input is looked up again; null means the result is complete and is kept.
+ */
+export interface ResolutionState {
+  status: ResolutionStatus;
+  expires_at: string | null;
+}
+
 export interface ResolveResponse {
+  resolution?: ResolutionState;
   recording: Recording;
   recording_confidence: number;
   identifiers: Array<{ kind: IdentifierKind; value: string }>;

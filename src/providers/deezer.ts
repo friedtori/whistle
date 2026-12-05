@@ -16,6 +16,21 @@ interface DeezerTrack {
   error?: { code?: number; message?: string };
 }
 
+/**
+ * Deezer reports a missing catalog item as HTTP 200 with `DataException` 800.
+ * Present it as a 404 so only its other application errors (quota,
+ * authentication) count as provider failures.
+ */
+export function deezerAbsenceAs404(http: HttpJson): HttpJson {
+  return async <T>(url: string, init?: RequestInit & { timeoutMs?: number }) => {
+    const response = await http<T>(url, init);
+    if (response.ok && (response.json as DeezerTrack | null)?.error?.code === 800) {
+      return { ...response, ok: false, status: 404, json: null };
+    }
+    return response;
+  };
+}
+
 export function createDeezerProvider(http: HttpJson = httpJson): Provider {
   return {
     platform: "deezer",

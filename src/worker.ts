@@ -17,9 +17,11 @@ export function servicesFromEnv(env: Env): RequestServices {
     budget,
     db: new D1Store(env.DB, budget),
     verification: { store: new AuthStore(env.DB, budget), config },
-    providers: (spend) =>
+    // Storefront and country decide what a catalog lookup can find.
+    cacheNamespace: `${config.appleStorefront}|${config.tidalCountry}`,
+    providers: (spend, deadline) =>
       createProviders(config, {
-        http: createHttpJson(spend),
+        http: createHttpJson(spend, deadline),
         mbGate: createDurableMbGate(env.MUSICBRAINZ_GATE, spend),
       }),
   };

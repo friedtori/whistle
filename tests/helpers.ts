@@ -121,6 +121,7 @@ export async function freshStore(): Promise<D1Store> {
   await env.DB.batch(
     [
       "corrections",
+      "resolutions",
       "platform_links",
       "identifiers",
       "recordings",

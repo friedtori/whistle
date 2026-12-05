@@ -6,7 +6,7 @@ import type { Config } from "./config.ts";
 import type { D1Store } from "./db.ts";
 import { HttpError, normalizePlatform } from "./ids.ts";
 import type { SubrequestBudget } from "./http.ts";
-import { present, resolveTrack } from "./pipeline.ts";
+import { DEFAULT_DEGRADED_RECHECK_MS, present, resolveTrack, type ResolveDeps } from "./pipeline.ts";
 import type { Platform, ProviderMap, ResolveQuery } from "./types.ts";
 import { PLATFORMS } from "./types.ts";
 import {
@@ -29,11 +29,14 @@ export const D1_CALLS_PER_RESOLVE = 8;
 
 /** Everything one request needs. Built per request so the subrequest budget is per invocation. */
 export interface RequestServices {
-  config: Pick<Config, "resolveSubrequestCap" | "batchMaxInputs" | "gitCommit">;
+  config: Pick<Config, "resolveSubrequestCap" | "batchMaxInputs" | "gitCommit"> &
+    Partial<Pick<Config, "unmatchedRecheckMs" | "degradedRecheckMs" | "lookupTimeoutMs">>;
   budget: SubrequestBudget;
   db: D1Store;
-  /** Providers whose outbound calls spend from `budget`. */
-  providers(budget: SubrequestBudget): ProviderMap;
+  /** Providers whose outbound calls spend from `budget` and stop at `deadline`. */
+  providers(budget: SubrequestBudget, deadline?: AbortSignal): ProviderMap;
+  /** Settings a stored result depends on (storefront, country). */
+  cacheNamespace?: string;
   /** Gum verification handshake and quotas. Omitted only in tests that exercise resolving alone. */
   verification?: VerificationServices;
   /** Clock (ms). Injectable for tests. */
@@ -241,6 +244,10 @@ export function createApp(services: ServicesFactory): Hono<AppEnv> {
 
   app.onError((err, c) => {
     if (err instanceof HttpError) {
+      if (err.code === "provider_unavailable") {
+        const retryMs = c.get("services").config.degradedRecheckMs ?? DEFAULT_DEGRADED_RECHECK_MS;
+        c.header("Retry-After", String(Math.ceil(retryMs / 1000)));
+      }
       return c.json({ error: { code: err.code, message: err.message } }, err.status as 400);
     }
     const message = err instanceof Error ? err.message : "Internal error";
@@ -309,11 +316,19 @@ async function meter(c: Context<AppEnv>, units: number): Promise<Response | null
   );
 }
 
-function resolveDeps(svc: RequestServices, budget: SubrequestBudget) {
+function resolveDeps(svc: RequestServices, budget: SubrequestBudget): ResolveDeps {
+  // One deadline per lookup: provider calls stop, what was found is stored as
+  // degraded, and the next request for the input carries on from there.
+  const signal = svc.config.lookupTimeoutMs ? AbortSignal.timeout(svc.config.lookupTimeoutMs) : undefined;
   return {
     db: svc.db,
-    providers: svc.providers(budget.child(svc.config.resolveSubrequestCap)),
+    providers: svc.providers(budget.child(svc.config.resolveSubrequestCap), signal),
     commit: svc.config.gitCommit,
+    cacheNamespace: svc.cacheNamespace,
+    now: svc.now,
+    unmatchedRecheckMs: svc.config.unmatchedRecheckMs,
+    degradedRecheckMs: svc.config.degradedRecheckMs,
+    signal,
   };
 }
 

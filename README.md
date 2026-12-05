@@ -54,12 +54,15 @@ Set with `wrangler secret put <NAME>` in production and in `.dev.vars` locally. 
 | `APPLE_STOREFRONT` | `us` | |
 | `TIDAL_COUNTRY` | `US` | |
 | `SUBREQUEST_LIMIT` | `1000` | Workers subrequest limit per invocation. **Set `50` on the Workers Free plan** |
-| `RESOLVE_SUBREQUEST_CAP` | `40` | Most provider calls (fetch + MusicBrainz gate) one resolve may make; further calls are skipped like a provider miss |
+| `RESOLVE_SUBREQUEST_CAP` | `40` | Most provider calls (fetch + MusicBrainz gate) one resolve may make; further calls count as a provider failure, so the result is stored as `degraded` and the next look carries on |
 | `BATCH_MAX_INPUTS` | `20` | `POST /v1/resolve/batch` input cap (max 100) |
 | `MUSICBRAINZ_MIN_INTERVAL_MS` | `1100` | Spacing enforced by the MusicBrainz gate |
 | `WHISTLE_GIT_COMMIT` | unset | Reported as `evidence.commit` |
 | `ANON_RESOLVES_PER_HOUR` | `60` | Anonymous resolves per client network per clock hour before the 429 challenge. Batch inputs count individually |
 | `VERIFIED_RESOLVES_PER_DAY` | `2000` | Resolves per verified Gum session per UTC day |
+| `UNMATCHED_RECHECK_SECONDS` | `3600` | A result with an enabled listening service unmatched is looked up again after this long |
+| `DEGRADED_RECHECK_SECONDS` | `30` | A result stored while a provider could not answer is looked up again after this long. Also the `Retry-After` on `503 provider_unavailable` |
+| `LOOKUP_TIMEOUT_MS` | `20000` | Provider calls for one lookup stop after this long; what was found is stored as `degraded` |
 | `GUM_LICENSE_PUBLIC_KEY` | `pkYYXaSz0geqU0mG5eCqr8v9QPIJffVSxpyNpH9THnU=` | Gum licence Worker's raw Ed25519 public key (base64). Public, so a var |
 
 When MusicKit catalog auth is configured, Apple lookups use the catalog API only (iTunes Search/Lookup is not used as a fallback, which avoids dead `/song/{id}` links). Without catalog auth, Apple uses public iTunes **lookup** (`lookup?id=` / `lookup?isrc=`). There is **no** `search?term=${isrc}` first-result fallback — that path returned unrelated songs whose ISRC was not the query. Deezer and MusicBrainz need no keys.
@@ -74,6 +77,10 @@ When MusicKit catalog auth is configured, Apple lookups use the catalog API only
 ## API
 
 All resolve responses include `recording`, `recording_confidence`, `identifiers`, `links[]` (`confidence` + `method` on every platform, including unmatched), `cached`, and `evidence` (rule version, reuse, query_match vs destinations, `providers_enabled`, `credentials_skipped` as a count — never tokens or keys).
+
+Resolve responses also carry `resolution: { status, expires_at }`. `status` is `complete` when every provider that mattered answered, and `degraded` when one could not, in which case an unmatched link with `skip_reason: provider_unavailable` may only be an outage. `expires_at` is when the input will be looked up again; `null` means the result is complete and is kept (see Stored results).
+
+If the source itself cannot be fetched because a provider is down, the API answers `503 provider_unavailable` with `Retry-After` and stores nothing. `404 not_found` is returned only when the providers answered and none has the track. `504 lookup_timeout` means the lookup deadline passed before the source was known.
 
 `recording_confidence` is input→recording certainty (the fuzzy selection score for artist+title, `0.98` for a trusted ISRC, `1` for a direct platform+id on its own platform). `links[].confidence` / `links[].method` are destination-hop certainty. Teleport should treat `recording_confidence` as “is this the right recording” and `link.confidence`/`method` as “is this hop faithful.” An ISRC expansion from a fuzzy source stays `isrc_from_fuzzy` at `0.8 × 0.98` and does **not** raise `recording_confidence`.
 
@@ -119,23 +126,51 @@ Normal requests are anonymous. The resolve endpoints (`GET /v1/resolve`, `POST /
 
 ### Pipeline
 
-1. Cache (exact input identifier, including a normalized `query` key for artist+title+duration, plus album when sent)
+1. Stored result for the exact input identifier (including a normalized `query` key for artist+title+duration, plus album when sent), while it is current (see Stored results)
 2. ISRC lookups (Deezer, Apple, Tidal, MusicBrainz) — or, for artist+title, a Deezer/Apple/Tidal search bootstrap that must pass the fuzzy gates. Seed/input ISRCs use `method: isrc` / `0.98`; a direct platform+id match on its own platform stays `1`. ISRCs discovered via a fuzzy MusicBrainz match are tagged `isrc_from_fuzzy` at `0.8 × 0.98` and are not stored as ISRC identifiers
 3. MusicBrainz sibling ISRCs on the same recording (same provenance as the MB match), then a second ISRC pass that skips already-tried `(platform, isrc)` pairs
 4. MusicBrainz URL relations
-5. Fuzzy title/artist search — requires positive durations within 2 seconds, title token similarity ≥0.8, and primary-artist token similarity ≥0.8 (missing credits fail closed). Collapsed titles like `HandsOn` / `Hands On` count as equal. Unicode letters and combining marks are preserved with NFKC normalization; cross-script transliteration is not an acceptance path. Version families (`live`, `remix`, `edit`, `remaster`, `acoustic`, `instrumental`, `karaoke`, `cover`, `demo`, `session`, `acapella` / `a cappella`) must agree across title + album + URL slug; version-bearing titles must also agree after punctuation and spelling-alias normalization, so different named mixes or live venues are rejected. Deezer/Spotify/MusicBrainz retry a plain `artist title` query when the strict fielded search returns no **accepted** hit (not only when it returns no rows). MusicBrainz plain queries escape Lucene operators; Deezer quotes the plain query so `:` is not a field separator
+5. Fuzzy title/artist search — requires positive durations within 2 seconds, title token similarity ≥0.8, and primary-artist token similarity ≥0.8 (missing credits fail closed). Collapsed titles like `HandsOn` / `Hands On` count as equal. Unicode letters and combining marks are preserved with NFKC normalization; cross-script transliteration is not an acceptance path. Version families (`live`, `remix`, `edit`, `remaster`, `acoustic`, `instrumental`, `karaoke`, `cover`, `demo`, `session`, `acapella` / `a cappella`) must agree across title + album + URL slug; a bare `mix` or `mixed` is a version in a track title only, because in an album name or URL it usually names a compilation; version-bearing titles must also agree after punctuation and spelling-alias normalization, so different named mixes or live venues are rejected. Deezer/Spotify/MusicBrainz retry a plain `artist title` query when the strict fielded search returns no **accepted** hit (not only when it returns no rows). MusicBrainz plain queries escape Lucene operators; Deezer quotes the plain query so `:` is not a field separator
    - **Destination contradiction check.** Every hop (ISRC, MusicBrainz relation, fuzzy) and every recording reuse is also checked against the chosen recording: title similarity ignoring parenthetical subtitles ≥0.5 (a Latin/non-Latin pair is not treated as a contradiction here, because the identity already comes from an identifier), version families on title + album + URL slug, duration within 2 s when both are known, and any artist overlap when both sides have artists. A hop that fails is left unmatched with `skip_reason: destination_mismatch
 6. Spotify last (trusted ISRC, then `isrc_from_fuzzy`, then search). Never used as the sole authority for other platforms
 
 Artist+title resolve is for listening-history rows that have no ISRC. **`duration_ms` is required** (or `duration` in seconds on GET). Bootstrap and all destination searches use the same fuzzy acceptance gates above. Optional `album` is a soft preference among accepted candidates: matching album titles win, and obvious compilations (`greatest hits`, `the collection`, …) are downranked unless they are the only match or the query album itself looks like a compilation. The bootstrap platform link is stored with `method: "fuzzy"` at the actual selection score. If search finds no accepted hit, the API returns `404 not_found`.
 
-Fuzzy matching is conservative: reordered or differently formatted joint artist credits (for example a query artist of `A feat. B`) may be rejected, and cross-script transliteration is not implemented. Thresholds are heuristics, not calibrated probabilities. Existing cached resolutions are not revalidated by these gates; the gates apply when running a new search.
+Before titles are compared, narrow presentation wrappers are removed: a trailing `(Official Video)`, a catalogue/side or `Artist - ` prefix when the prefix is the credited artist, and a trailing `Original Mix`. TIDAL's separate `version` field is folded into the title, and its linked album is read.
+
+Artist credits are compared lead to lead (token similarity ≥0.8). Beyond that, credit formats are read: `A feat. B` against `["A", "B"]`, `A & B` against `B & A` when the complete main-credit sets agree, and a joint credit whose second name moved into a `(feat. …)` title credit. Two different leads sharing a guest are still rejected.
+
+**Same-release recovery** runs only when ordinary fuzzy acceptance finds nothing. If the source names no version (or only `Mixed`), has an album, and exactly one track on that same album matches on base title, credits and duration, that track is accepted with `method: "release_context"` at `0.75`. It abstains when two versions on the release fit, when distinct catalog IDs lack agreeing ISRCs, for remasters, and when the source names its own version. Like `fuzzy`, its ISRCs are not trusted (`isrc_from_fuzzy` downstream). The destination contradiction check skips its version comparison for this method only.
+
+Cross-script transliteration is not implemented. Thresholds are heuristics, not calibrated probabilities.
 
 `npm run dump:seed-cases` resolves the named seed titles (including Oh No Now My, SYW, Pigwig, HandsOn, Dexter, Storm Mother, archive thicc, Midnight Sun, Spin Spin Sugar, AL-90) against live DSPs and prints JSON plus `evidence`. Durations default to archive values; pass `--pigwig-ms=` / `--handson-ms=` / `--dexter-ms=` etc. to override. Live-only Node script (reads `.dev.vars` when present, uses an in-memory SQLite stand-in for D1 and an in-process MusicBrainz limiter); not part of default `npm test`.
 
 `npm run replay:seed-archive` reads archive JSONL (`--fuzzy=` / `--isrc=`, or `/tmp/whistle-seed` when present) and writes `artifacts/match-correctness/`. Default is **named cases** + `--dry-fixtures` (title floor / URL version evaluation, no DSP). Pass `--all` for the full 900+374 (pace MusicBrainz) and `--live` to call `resolveTrack`. Output includes `run_id`, timestamp, `git rev-parse HEAD`, `matching_rule_version`, `providers_enabled`, `credentials_skipped`. No secrets. See `artifacts/match-correctness/BEFORE_AFTER.md`.
 
-Repeat lookups of the same input are served from the D1 cache.
+### Stored results
+
+Every resolve is stored in D1 (`resolutions`, one row per input) and reused for the next request for that input. A stored result is current while:
+
+- it was built under the current `MATCHING_RULE_VERSION` and storefront settings (`APPLE_STOREFRONT`, `TIDAL_COUNTRY`),
+- the set of enabled providers is the same, and
+- it is not yet due for another look.
+
+When it is due depends on what the lookup found:
+
+| Result | Looked up again |
+| --- | --- |
+| Every enabled listening service matched | never (until the rules, storefront or provider set change) |
+| An enabled listening service had no match | after `UNMATCHED_RECHECK_SECONDS` (1 h) |
+| A provider could not answer (`degraded`) | after `DEGRADED_RECHECK_SECONDS` (30 s) |
+
+MusicBrainz is evidence, not a destination: a missing MusicBrainz link does not make a result incomplete, and a MusicBrainz failure counts only while a listening service is still unmatched.
+
+A provider that cannot answer (auth, quota, transport, a malformed body, a busy MusicBrainz gate, a spent subrequest budget) throws instead of reading as "no result", so an outage is never stored as catalog absence. A `404`, and Deezer's `DataException` 800, are absence. Apple's rejected catalog credentials stay a skip reason (`credentials_missing`).
+
+Another look is incremental: only platforms without a match are searched, and a matched link is never replaced, so links found earlier survive an outage. A change of rules or storefront rebuilds the recording instead: its links are dropped and every platform is judged again, in the same transaction as the new result. Inputs that selected the same recording share its state. A switched-on provider triggers another look without dropping links.
+
+Not carried over from the Express version: coalescing concurrent lookups of one input. Workers cannot share an in-flight request's I/O across requests, so two simultaneous first lookups of the same input both run.
 
 Resolve endpoints are metered per client and per verified Gum session (see Verification); keep a coarse zone rate-limit rule in front of the custom domain as well. MusicBrainz is kept at ≤1 req/s globally by the `MusicBrainzGate` Durable Object. Review each provider ToS before commercial use.
 
@@ -143,5 +178,5 @@ Resolve endpoints are metered per client and per verified Gum session (see Verif
 
 - **Recording**: `id`, `title`, `artists[]`, `duration_ms`, `mbid?`
 - **Identifier**: `recording_id`, `kind` (`isrc` \| `spotify` \| `apple` \| `deezer` \| `tidal` \| `ytm` \| `musicbrainz` \| `query`), `value`
-- **PlatformLink**: `id`, `recording_id`, `platform`, `url`, `duration_ms`, `confidence`, `method`, `verified_at`, `unmatched`, `skip_reason?` (`destination_mismatch` when a hop was found and refused)
+- **PlatformLink**: `id`, `recording_id`, `platform`, `url`, `duration_ms`, `confidence`, `method`, `verified_at`, `unmatched`, `skip_reason?` (`destination_mismatch` when a hop was found and refused; `provider_unavailable` when the provider could not answer; `credentials_missing`; `unmatched`)
 - **Correction**: `link_id?`, `recording_id?`, `reason` (`wrong` \| `missing`), `submitted_at`, `status`

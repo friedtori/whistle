@@ -1,5 +1,5 @@
 import { canonicalUrl, parsePlatformFromUrl } from "../ids.ts";
-import { asArray, asNumber, asRecord, asString, httpJson, sleep, type HttpJson, type JsonResponse } from "../http.ts";
+import { asArray, asNumber, asRecord, asString, checkedResponse, httpJson, sleep, type HttpJson, type JsonResponse } from "../http.ts";
 import { escapeLucene, searchWithPlainFallback } from "./search.ts";
 import type { MusicBrainzProvider, SearchQuery, TrackHit, UrlRelation } from "../types.ts";
 
@@ -48,6 +48,15 @@ export function createLocalMbGate(
   return {
     get<T>(path: string) {
       return limiter(() => musicBrainzRequest(http, userAgent, path)) as Promise<JsonResponse<T>>;
+    },
+  };
+}
+
+/** Gate whose failures (HTTP errors, a busy queue, a spent budget) throw instead of reading as "no result". */
+export function checkedMbGate(gate: MbGate): MbGate {
+  return {
+    async get<T>(path: string) {
+      return checkedResponse(await gate.get<T>(path));
     },
   };
 }
