@@ -778,3 +778,49 @@ describe("resolution pipeline", () => {
     expect(result.recording_confidence).not.toBe(0.98);
   });
 });
+
+describe("same-release matches in the pipeline", () => {
+  const acoustic = hit("apple", {
+    title: "Homesick (Acoustic)",
+    artists: ["A Day To Remember"],
+    album: "Homesick (Special Edition)",
+    duration_ms: 248000,
+  });
+
+  it("keeps same-release bootstrap provenance and inferred ISRC trust", async () => {
+    const providers = mockProviders({
+      apple: stubProvider("apple", { searchHits: [acoustic] }),
+      tidal: stubProvider("tidal", { byIsrc: { [acoustic.isrc!]: { ...acoustic, platform: "tidal", id: "123" } } }),
+    });
+    const result = await resolveTrack(
+      { artist: acoustic.artists[0], title: "Homesick", album: acoustic.album!, duration_ms: 248000 },
+      { db: await freshStore(), providers },
+    );
+    expect(result.links.find((l) => l.platform === "apple")).toMatchObject({ method: "release_context", confidence: 0.75 });
+    expect(result.links.find((l) => l.platform === "tidal")).toMatchObject({ method: "isrc_from_fuzzy" });
+    expect(result.identifiers.some((id) => id.kind === "isrc")).toBe(false);
+    expect(result.evidence.query_match).toMatchObject({ method: "release_context", confidence: 0.75 });
+  });
+
+  it("accepts a same-release destination that names the version the source left out", async () => {
+    const source = hit("deezer", {
+      id: "homesick",
+      title: "Homesick",
+      artists: acoustic.artists,
+      album: acoustic.album,
+      duration_ms: 248000,
+      isrc: null,
+      url: "https://www.deezer.com/track/homesick",
+    });
+    const providers = mockProviders({
+      deezer: stubProvider("deezer", { byId: { homesick: source } }),
+      apple: stubProvider("apple", { searchHits: [{ ...acoustic, isrc: null }] }),
+    });
+    const result = await resolveTrack({ platform: "deezer", id: "homesick" }, { db: await freshStore(), providers });
+    expect(result.links.find((l) => l.platform === "apple")).toMatchObject({
+      unmatched: false,
+      method: "release_context",
+      confidence: 0.75,
+    });
+  });
+});

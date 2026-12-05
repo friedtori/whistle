@@ -487,10 +487,11 @@ describe("Apple destination URL/album version leaks", () => {
 });
 
 describe("archive thicc + Midnight Sun", () => {
-  // Reconciled with main@c26f802: a version-bearing candidate title must agree
-  // with the query title after version normalization, so a bare "thicc" query no
-  // longer auto-accepts the named remix even when the album names it.
-  it("archive thicc: title=thicc + remix album → 404 for acapella, remix, and both", async () => {
+  // Ordinary fuzzy acceptance still requires version-bearing titles to agree, so
+  // a bare "thicc" query never accepts the acapella. The named remix on the
+  // query's own release is recovered by same-release matching, with its own
+  // method and confidence (PR #5's intended outcome; see BEFORE_AFTER.md row 421).
+  it("archive thicc: title=thicc + remix album → 404 for acapella; remix via release context", async () => {
     expectInputKey("shygirl\tthicc\tthicc (fedde le grand remix)\t223000");
     const duration_ms = 223_000;
     const query = {
@@ -524,19 +525,18 @@ describe("archive thicc + Midnight Sun", () => {
       }),
     ).rejects.toMatchObject({ status: 404, code: "not_found" });
 
-    await expect(
-      resolveTrack(query, {
+    for (const searchHits of [[remix], [acapella, remix]]) {
+      const recovered = await resolveTrack(query, {
         db: await freshStore(),
-        providers: mockProviders({ deezer: stubProvider("deezer", { searchHits: [remix] }) }),
-      }),
-    ).rejects.toMatchObject({ status: 404, code: "not_found" });
-
-    await expect(
-      resolveTrack(query, {
-        db: await freshStore(),
-        providers: mockProviders({ deezer: stubProvider("deezer", { searchHits: [acapella, remix] }) }),
-      }),
-    ).rejects.toMatchObject({ status: 404, code: "not_found" });
+        providers: mockProviders({ deezer: stubProvider("deezer", { searchHits }) }),
+      });
+      expect(recovered.recording.title).toBe(remix.title);
+      expect(recovered.links.find((link) => link.platform === "deezer")).toMatchObject({
+        url: remix.url,
+        method: "release_context",
+        confidence: 0.75,
+      });
+    }
 
     // The full remix title still resolves to the remix.
     const exact = await resolveTrack(
@@ -601,10 +601,11 @@ describe("archive thicc + Midnight Sun", () => {
 });
 
 describe("positive identity controls", () => {
-  // Reconciled with main@c26f802: main removed the substring-title bonus, so a bare
-  // "Spin Spin Sugar" query no longer accepts the named mix (title sim 2/7). This
-  // positive control from PR #5 flips to 404; the exact mix title still resolves.
-  it("Sneaker Pimps / Becoming Remixed / 543000: bare title 404s, exact mix title resolves", async () => {
+  // There is no substring-title bonus, so ordinary fuzzy acceptance rejects the
+  // named mix for a bare "Spin Spin Sugar" query (title sim 2/7). The query's album
+  // and duration identify the one mix on that release, so same-release matching
+  // recovers it; without the album the bare title still 404s.
+  it("Sneaker Pimps / Becoming Remixed / 543000: bare title needs the release; exact mix title resolves", async () => {
     const original = hit("deezer", {
       id: "spin-orig",
       title: "Spin Spin Sugar",
@@ -625,13 +626,24 @@ describe("positive identity controls", () => {
     });
     await expect(
       resolveTrack(
-        { artist: "Sneaker Pimps", title: "Spin Spin Sugar", album: "Becoming Remixed", duration_ms: 543_000 },
+        { artist: "Sneaker Pimps", title: "Spin Spin Sugar", duration_ms: 543_000 },
         {
           db: await freshStore(),
           providers: mockProviders({ deezer: stubProvider("deezer", { searchHits: [original, mix] }) }),
         },
       ),
     ).rejects.toMatchObject({ status: 404, code: "not_found" });
+    const recovered = await resolveTrack(
+      { artist: "Sneaker Pimps", title: "Spin Spin Sugar", album: "Becoming Remixed", duration_ms: 543_000 },
+      {
+        db: await freshStore(),
+        providers: mockProviders({ deezer: stubProvider("deezer", { searchHits: [original, mix] }) }),
+      },
+    );
+    expect(recovered.links.find((link) => link.platform === "deezer")).toMatchObject({
+      url: mix.url,
+      method: "release_context",
+    });
     const result = await resolveTrack(
       {
         artist: "Sneaker Pimps",
@@ -670,11 +682,10 @@ describe("positive identity controls", () => {
     expect(result.recording.title).toBe(title);
   });
 
-  // Reconciled with main@c26f802: primary credits are compared with a 0.8 token
-  // threshold, so a query artist string that embeds "feat. Iggy Azalea" is rejected
-  // (main documents this: joint credits "may be rejected"). The bare primary artist
-  // still matches a candidate whose first credit is that artist.
-  it("primary-artist gate: bare primary artist accepts; 'A feat. B' query string 404s", async () => {
+  // Lead credits are compared with a 0.8 token threshold. A query artist string
+  // that embeds "feat. Iggy Azalea" is read as lead + guest, so it matches a
+  // candidate credited to both; a different lead sharing the guest does not.
+  it("primary-artist gate: bare primary artist and 'A feat. B' accept; a different lead does not", async () => {
     const row = hit("deezer", {
       id: "problem",
       title: "Problem",
@@ -683,9 +694,17 @@ describe("positive identity controls", () => {
       isrc: null,
       url: "https://www.deezer.com/track/problem",
     });
+    const featured = await resolveTrack(
+      { artist: "Ariana Grande feat. Iggy Azalea", title: "Problem", duration_ms: 200_000 },
+      {
+        db: await freshStore(),
+        providers: mockProviders({ deezer: stubProvider("deezer", { searchHits: [row] }) }),
+      },
+    );
+    expect(featured.recording.title).toBe("Problem");
     await expect(
       resolveTrack(
-        { artist: "Ariana Grande feat. Iggy Azalea", title: "Problem", duration_ms: 200_000 },
+        { artist: "Someone Else feat. Iggy Azalea", title: "Problem", duration_ms: 200_000 },
         {
           db: await freshStore(),
           providers: mockProviders({ deezer: stubProvider("deezer", { searchHits: [row] }) }),

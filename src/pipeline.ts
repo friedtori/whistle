@@ -1,5 +1,5 @@
 import type { D1Store, RecordingRow, Store } from "./db.ts";
-import { destinationMatchesRecording, pickFuzzyMatch } from "./fuzzy.ts";
+import { destinationMatchesRecording, pickFuzzyMatch, RELEASE_CONTEXT_CONFIDENCE, type FuzzyMatch } from "./fuzzy.ts";
 import { HttpError, canonicalUrl, parseInput } from "./ids.ts";
 import type {
   DestinationEvidence,
@@ -77,10 +77,12 @@ async function resolveInUnit(
 
   let source: TrackHit | null = null;
   let fuzzyScore: number | undefined;
+  let bootstrapMethod: FuzzyMatch["method"] | undefined;
   if (parsed.kind === "query") {
     const picked = await bootstrapFromSearch(parsed, deps.providers);
     source = picked?.hit ?? null;
     fuzzyScore = picked?.confidence;
+    bootstrapMethod = picked?.method;
   } else {
     source = await fetchSource(
       { kind: parsed.kind, value: parsed.value, url: parsed.url },
@@ -101,17 +103,17 @@ async function resolveInUnit(
   const found = await findOrCreateRecording(deps.db, source, originConfidence);
   const recording = found.recording;
   await deps.db.addIdentifier(recording.id, parsed.kind, parsed.value);
-  const sourceMethod = methodForSource(parsed.kind, source);
+  const sourceMethod = bootstrapMethod ?? methodForSource(parsed.kind, source);
   const sourceConfidence =
     parsed.kind === "query" ? fuzzyScore : parsed.kind === source.platform ? 1 : undefined;
   await rememberHit(deps.db, recording.id, source, sourceMethod, sourceConfidence);
-  noteDestination(session, source, true, sourceMethod, sourceConfidence ?? (sourceMethod === "fuzzy" ? fuzzyScore : undefined));
+  noteDestination(session, source, true, sourceMethod, sourceConfidence ?? (isFuzzyMethod(sourceMethod) ? fuzzyScore : undefined));
 
   const isrcs = new IsrcBag();
   if (parsed.kind === "isrc") isrcs.add([parsed.value], "trusted");
   isrcs.add(
     collectIsrcs(source),
-    sourceMethod === "fuzzy" || parsed.kind === "query" ? "fuzzy" : "trusted",
+    isFuzzyMethod(sourceMethod) || parsed.kind === "query" ? "fuzzy" : "trusted",
   );
   for (const isrc of isrcs.trusted()) await deps.db.addIdentifier(recording.id, "isrc", isrc);
 
@@ -243,14 +245,19 @@ async function rememberHit(
     await db.addIdentifier(recordingId, "musicbrainz", hit.id);
     await db.updateRecording(recordingId, { mbid: hit.id });
   }
-  if (method !== "fuzzy" && method !== "isrc_from_fuzzy") {
+  if (!isFuzzyMethod(method) && method !== "isrc_from_fuzzy") {
     for (const isrc of collectIsrcs(hit)) {
       await db.addIdentifier(recordingId, "isrc", isrc);
     }
   }
   if (hit.mbid) await db.updateRecording(recordingId, { mbid: hit.mbid });
   const resolvedConfidence =
-    confidence ?? (method === "fuzzy" ? 0.65 : CONFIDENCE[method as keyof typeof CONFIDENCE] ?? 0.9);
+    confidence ??
+    (method === "release_context"
+      ? RELEASE_CONTEXT_CONFIDENCE
+      : method === "fuzzy"
+        ? 0.65
+        : CONFIDENCE[method as keyof typeof CONFIDENCE] ?? 0.9);
   await db.upsertLink({
     recordingId,
     platform: hit.platform,
@@ -260,6 +267,11 @@ async function rememberHit(
     method,
     unmatched: false,
   });
+}
+
+/** Title/credit matches: no identifier backs them, so their ISRCs are not trusted. */
+function isFuzzyMethod(method: MatchMethod | null | undefined): boolean {
+  return method === "fuzzy" || method === "release_context";
 }
 
 function methodForSource(kind: IdentifierKind, source: TrackHit): MatchMethod {
@@ -273,7 +285,7 @@ function methodForSource(kind: IdentifierKind, source: TrackHit): MatchMethod {
 async function bootstrapFromSearch(
   parsed: { artist?: string; title?: string; album?: string; duration_ms?: number },
   providers: ProviderMap,
-): Promise<{ hit: TrackHit; confidence: number } | null> {
+): Promise<FuzzyMatch | null> {
   const artist = parsed.artist?.trim() ?? "";
   const title = parsed.title?.trim() ?? "";
   const album = parsed.album?.trim() || undefined;
@@ -343,7 +355,7 @@ async function runMbStage(
   // hop keeps that provenance; otherwise its sibling ISRCs would be laundered
   // into trusted ISRCs and surface as `method: "isrc"` at 0.98.
   const mbLink = (await deps.db.listLinks(recordingId)).find((link) => link.platform === "musicbrainz" && !link.unmatched);
-  const mbLinkFuzzy = mbLink?.method === "fuzzy" || mbLink?.method === "isrc_from_fuzzy";
+  const mbLinkFuzzy = isFuzzyMethod(mbLink?.method) || mbLink?.method === "isrc_from_fuzzy";
   let mbOrigin: IsrcOrigin | null = mbid ? (mbLinkFuzzy ? "fuzzy" : "trusted") : null;
 
   if (!mbid) {
@@ -379,7 +391,7 @@ async function runMbStage(
           pickFuzzyMatch(mbProbe, candidates) !== null,
       });
       const picked = pickFuzzyMatch(mbProbe, hits);
-      if (picked && await acceptDestinationHit(deps, recordingId, picked.hit, "fuzzy", picked.confidence)) {
+      if (picked && await acceptDestinationHit(deps, recordingId, picked.hit, picked.method, picked.confidence)) {
         isrcs.add(collectIsrcs(picked.hit), "fuzzy");
         mbid = picked.hit.mbid ?? picked.hit.id;
         mbOrigin = "fuzzy";
@@ -466,7 +478,7 @@ async function runFuzzyStage(deps: Session, recordingId: string, source: TrackHi
       });
       const picked = pickFuzzyMatch(probe, hits);
       if (picked) {
-        await acceptDestinationHit(deps, recordingId, picked.hit, "fuzzy", picked.confidence);
+        await acceptDestinationHit(deps, recordingId, picked.hit, picked.method, picked.confidence);
       } else {
         await noteContradictoryHits(deps, recordingId, platform, hits);
       }
@@ -516,7 +528,7 @@ async function runSpotifyLast(
     });
     const picked = pickFuzzyMatch(probe, hits);
     if (picked) {
-      await acceptDestinationHit(deps, recordingId, picked.hit, "fuzzy", picked.confidence);
+      await acceptDestinationHit(deps, recordingId, picked.hit, picked.method, picked.confidence);
     } else {
       await noteContradictoryHits(deps, recordingId, "spotify", hits);
     }
@@ -618,7 +630,7 @@ async function acceptDestinationHit(
   confidence?: number,
 ): Promise<boolean> {
   const recording = (await deps.db.findRecordingById(recordingId))!;
-  if (!destinationMatchesRecording(recording, hit)) {
+  if (!destinationMatchesRecording(recording, hit, { sameRelease: method === "release_context" })) {
     noteDestination(deps, hit, false, method, 0, "destination_mismatch");
     await markUnmatched(deps.db, recordingId, hit.platform, "destination_mismatch");
     return false;
@@ -832,7 +844,7 @@ async function recordingConfidence(db: Store, recording: RecordingRow): Promise<
   const identifiers = await db.listIdentifiers(recording.id);
   const links = await db.listLinks(recording.id);
   if (identifiers.some((id) => id.kind === "query")) {
-    const fuzzy = links.find((link) => link.method === "fuzzy" && !link.unmatched);
+    const fuzzy = links.find((link) => isFuzzyMethod(link.method) && !link.unmatched);
     return fuzzy?.confidence ?? 0.65;
   }
   const direct = identifiers.some(

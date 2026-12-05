@@ -22,7 +22,7 @@ export const IDENTIFIER_KINDS = [
 
 export type IdentifierKind = (typeof IDENTIFIER_KINDS)[number];
 
-export const MATCH_METHODS = ["isrc", "isrc_from_fuzzy", "mb_relation", "fuzzy", "user"] as const;
+export const MATCH_METHODS = ["isrc", "isrc_from_fuzzy", "mb_relation", "fuzzy", "release_context", "user"] as const;
 export type MatchMethod = (typeof MATCH_METHODS)[number];
 
 export interface Recording {

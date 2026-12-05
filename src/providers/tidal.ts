@@ -4,6 +4,7 @@ import { canonicalUrl } from "../ids.ts";
 import { asArray, asNumber, asRecord, asString, httpJson, type HttpJson } from "../http.ts";
 import { clientCredentialsToken } from "./token-cache.ts";
 import type { Provider, SearchQuery, TrackHit } from "../types.ts";
+import { tidalTrackTitle } from "./tidal-title.ts";
 
 export function createTidalProvider(config: Config, request: HttpJson = httpJson): Provider {
   async function bearer(): Promise<string | null> {
@@ -34,13 +35,13 @@ export function createTidalProvider(config: Config, request: HttpJson = httpJson
     supportsIsrcLookup: true,
     async getById(id) {
       const json = await tidalGet<TidalDoc>(
-        `/tracks/${encodeURIComponent(id)}?countryCode=${config.tidalCountry}&include=artists`,
+        `/tracks/${encodeURIComponent(id)}?countryCode=${config.tidalCountry}&include=artists,albums`,
       );
       return json ? fromDoc(json, id) : null;
     },
     async getByIsrc(isrc) {
       const json = await tidalGet<TidalDoc>(
-        `/tracks?countryCode=${config.tidalCountry}&filter[isrc]=${encodeURIComponent(isrc)}&include=artists`,
+        `/tracks?countryCode=${config.tidalCountry}&filter[isrc]=${encodeURIComponent(isrc)}&include=artists,albums`,
       );
       const id = firstId(json);
       return json && id ? fromDoc(json, id) : null;
@@ -50,7 +51,7 @@ export function createTidalProvider(config: Config, request: HttpJson = httpJson
       const params = new URLSearchParams({
         "filter[query]": q,
         countryCode: config.tidalCountry,
-        include: "tracks,tracks.artists",
+        include: "tracks,tracks.artists,tracks.albums",
       });
       const json = await tidalGet<TidalDoc>(
         `/searchResults?${params}`,
@@ -117,11 +118,23 @@ function fromResource(resource: Record<string, unknown> | null, included?: unkno
     platform: "tidal",
     id,
     url: canonicalUrl("tidal", id),
-    title,
+    title: tidalTrackTitle(title, asString(attrs?.version)),
     artists,
+    album: albumTitle(resource, included),
     duration_ms: duration,
     isrc: asString(attrs?.isrc),
   };
+}
+
+function albumTitle(resource: Record<string, unknown>, included?: unknown[]): string | null {
+  const refs = asArray(asRecord(asRecord(resource.relationships)?.albums)?.data);
+  const titles = refs.flatMap((ref) => {
+    const album = asArray(included).map(asRecord).find((item) =>
+      item?.type === "albums" && item.id === asString(asRecord(ref)?.id));
+    const title = asString(asRecord(album?.attributes)?.title);
+    return title ? [title] : [];
+  });
+  return titles.length && new Set(titles).size === 1 ? titles[0] : null;
 }
 
 function artistNames(resource: Record<string, unknown>, included?: unknown[]): string[] {

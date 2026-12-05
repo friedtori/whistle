@@ -21,6 +21,17 @@ const VERSION_FAMILIES: Array<{ family: string; pattern: RegExp }> = [
 ];
 
 /**
+ * Families read from a track *title* only. A bare "mix" names a version there
+ * ("Dark Garage Mix"), but in an album name or URL slug it usually names a
+ * compilation ("Summer Mix 2019") that carries the original recording.
+ */
+const TITLE_ONLY_FAMILIES: Array<{ family: string; pattern: RegExp }> = [
+  { family: "remix", pattern: /\bmix\b/i },
+  { family: "mixed", pattern: /\bmixed\b/i },
+];
+const TITLE_FAMILIES = [...VERSION_FAMILIES, ...TITLE_ONLY_FAMILIES];
+
+/**
  * Contradiction floor for destination hops whose identity comes from an ISRC,
  * an MBID, or a MusicBrainz URL relation (and for recording reuse). This is
  * deliberately looser than the fuzzy acceptance threshold: it only rejects
@@ -30,23 +41,33 @@ export const TITLE_SIMILARITY_FLOOR = 0.5;
 
 const ARTIST_STOP_WORDS = new Set(["the", "a", "an", "and", "of", "feat", "ft", "featuring"]);
 
-export function versionFamilies(title: string): Set<string> {
+/** Families found in album/URL context text (or any text when no title is at hand). */
+export function versionFamilies(text: string): Set<string> {
+  return familiesIn(text, VERSION_FAMILIES);
+}
+
+/** Families found in a track title, including the title-only ones ("mix", "mixed"). */
+export function titleVersionFamilies(title: string): Set<string> {
+  return familiesIn(title, TITLE_FAMILIES);
+}
+
+function familiesIn(text: string, families: typeof VERSION_FAMILIES): Set<string> {
   const found = new Set<string>();
-  for (const { family, pattern } of VERSION_FAMILIES) {
-    if (pattern.test(title)) found.add(family);
+  for (const { family, pattern } of families) {
+    if (pattern.test(text)) found.add(family);
   }
   return found;
 }
 
+function sameFamilies(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const family of a) if (!b.has(family)) return false;
+  return true;
+}
+
 /** Version families must agree. `text` may include album and URL-slug words. */
 export function versionFamiliesConflict(sourceText: string, candidateText: string): boolean {
-  const a = versionFamilies(sourceText);
-  const b = versionFamilies(candidateText);
-  if (a.size !== b.size) return true;
-  for (const family of a) {
-    if (!b.has(family)) return true;
-  }
-  return false;
+  return !sameFamilies(versionFamilies(sourceText), versionFamilies(candidateText));
 }
 
 /**
@@ -64,14 +85,14 @@ export function versionKeywordsConflict(
   if (versionFamiliesConflict(context.source ?? sourceTitle, context.candidate ?? candidateTitle)) {
     return true;
   }
-  const titleFamilies = versionFamilies(sourceTitle).size + versionFamilies(candidateTitle).size;
+  const titleFamilies = titleVersionFamilies(sourceTitle).size + titleVersionFamilies(candidateTitle).size;
   if (titleFamilies > 0 && versionTitle(sourceTitle) !== versionTitle(candidateTitle)) return true;
   return false;
 }
 
 function versionTitle(title: string): string {
   let normalized = title;
-  for (const { family, pattern } of VERSION_FAMILIES) {
+  for (const { family, pattern } of TITLE_FAMILIES) {
     normalized = normalized.replace(new RegExp(pattern.source, "gi"), family);
   }
   return normalizeTitle(normalized);
@@ -284,25 +305,92 @@ export type FuzzyCandidate = Pick<TrackHit, "title" | "duration_ms" | "artists">
   url?: string | null;
 };
 
+type Credited = { title: string; artists: string[] | string };
+
+function artistList(artists: string[] | string | null | undefined): string[] {
+  if (artists == null) return [];
+  return (Array.isArray(artists) ? artists : [artists]).map((name) => name.trim()).filter(Boolean);
+}
+
+function creditedArtists(track: Credited): { primary: string[]; guests: string[] } {
+  const split = (text: string) => text.split(/\s*(?:,|&|\band\b)\s*/i).map((s) => s.trim()).filter(Boolean);
+  const primary: string[] = [];
+  const guests: string[] = [];
+  for (const artist of artistList(track.artists)) {
+    const [main, ...featured] = artist.split(/\s+(?:feat\.?|ft\.?|featuring)\s+/i);
+    primary.push(...split(main));
+    guests.push(...featured.flatMap(split));
+  }
+  for (const match of track.title.matchAll(/\b(?:feat\.?|ft\.?|featuring)\s+([^)[\]]+)/gi)) {
+    guests.push(...split(match[1]));
+  }
+  return { primary, guests };
+}
+
+/**
+ * Credit identity for fuzzy acceptance. The lead credits must agree; a shared
+ * guest or one common token cannot rescue a different performer, and missing
+ * credits fail closed. Beyond the plain lead-vs-lead comparison this reads
+ * credit formats: "A feat. B" vs ["A", "B"], "A & B" vs "B & A", and a joint
+ * credit whose second name moved into a "(feat. …)" title credit.
+ */
+function artistsCompatible(source: Credited, candidate: Credited): boolean {
+  const matches = (a: string, b: string) => artistSimilarity(a, b) >= ARTIST_MATCH_THRESHOLD;
+  // Preserve unsplit band names before interpreting credit separators.
+  if (matches(primaryArtist(source.artists), primaryArtist(candidate.artists))) return true;
+  const a = creditedArtists(source), b = creditedArtists(candidate);
+  if (!a.primary.length || !b.primary.length) return false;
+  // Reordered joint credits are safe only when the complete main-credit sets
+  // agree. A guest shared by two different lead performers is insufficient.
+  const sameJointCredits = a.primary.length > 1 && b.primary.length > 1 &&
+    a.primary.every((name) => b.primary.some((other) => matches(name, other))) &&
+    b.primary.every((name) => a.primary.some((other) => matches(name, other)));
+  if (sameJointCredits) return true;
+  if (!matches(a.primary[0], b.primary[0])) return false;
+  return a.primary.every((name) => [...b.primary, ...b.guests].some((other) => matches(name, other)));
+}
+
+/**
+ * Title with narrow presentation wrappers removed: a trailing
+ * "(Official Video)", a catalogue/side prefix or "Artist - " prefix when the
+ * prefix is the credited artist, and a trailing "Original Mix" (which names
+ * the unremixed recording, not a version of it).
+ */
+export function matchingTitle(track: Credited): string {
+  let title = track.title.normalize("NFKC").trim();
+  const video = /\s*[(\[]official (?:music )?video[)\]]\s*$/i;
+  const hasVideoWrapper = video.test(title);
+  title = title.replace(video, "");
+  // Strip a catalog/side prefix only when followed by the credited artist.
+  const withoutCatalog = title.replace(/^[A-Z]{2,}\d{2,}\s+[A-D]\d+\s+/i, "");
+  const separator = /\s+[-–—]\s+/.exec(withoutCatalog);
+  if (separator && (hasVideoWrapper || withoutCatalog !== title)) {
+    const prefix = withoutCatalog.slice(0, separator.index);
+    if (artistList(track.artists).some((artist) => normalizeText(artist) === normalizeText(prefix))) {
+      title = withoutCatalog.slice(separator.index + separator[0].length);
+    }
+  }
+  return title.replace(/\s*(?:[-–—]\s*original mix|[(\[]original mix[)\]])\s*$/i, "").trim();
+}
+
 export function evaluateFuzzy(source: FuzzySource, candidate: FuzzyCandidate): FuzzyDecision {
   if (!durationWithinGate(source.duration_ms, candidate.duration_ms)) {
     return { accepted: false, confidence: 0, reason: "duration" };
   }
+  const sourceTitle = matchingTitle(source), candidateTitle = matchingTitle(candidate);
   if (
-    versionKeywordsConflict(source.title, candidate.title, {
-      source: sourceVersionText(source),
-      candidate: destinationVersionText(candidate),
+    versionKeywordsConflict(sourceTitle, candidateTitle, {
+      source: sourceVersionText({ ...source, title: sourceTitle }),
+      candidate: destinationVersionText({ ...candidate, title: candidateTitle }),
     })
   ) {
     return { accepted: false, confidence: 0, reason: "version_keyword" };
   }
-  const sim = titleSimilarity(source.title, candidate.title);
+  const sim = titleSimilarity(sourceTitle, candidateTitle);
   if (sim < TITLE_MATCH_THRESHOLD) {
     return { accepted: false, confidence: 0, reason: "title" };
   }
-  // Compare primary credits independently so a shared guest or one common
-  // token cannot rescue a different performer. Missing credits fail closed.
-  if (artistSimilarity(primaryArtist(source.artists), primaryArtist(candidate.artists)) < ARTIST_MATCH_THRESHOLD) {
+  if (!artistsCompatible(source, candidate)) {
     return { accepted: false, confidence: 0, reason: "artist" };
   }
   const durDiff = Math.abs((source.duration_ms ?? 0) - (candidate.duration_ms ?? 0));
@@ -314,6 +402,10 @@ export function evaluateFuzzy(source: FuzzySource, candidate: FuzzyCandidate): F
  * Destination hops: reject contradictory metadata; missing fields are not
  * contradictions. Applied to every hop (ISRC, MB relation, fuzzy) and to
  * recording reuse. Fuzzy hops have already passed `evaluateFuzzy`.
+ *
+ * `sameRelease` is set for a `release_context` hop: that match exists because
+ * the destination names a version the source left out, on the same release,
+ * so the version comparison is the one check it has already answered.
  */
 export function destinationMatchesRecording(
   recording: { title: string; artists: string[]; duration_ms: number | null },
@@ -321,11 +413,17 @@ export function destinationMatchesRecording(
     album?: string | null;
     url?: string | null;
   },
+  options: { sameRelease?: boolean } = {},
 ): boolean {
   const sim = coreTitleSimilarity(recording.title, hit.title);
   const crossScript = isTransliterationPair(recording.title, hit.title);
   if (sim < TITLE_SIMILARITY_FLOOR && !crossScript) return false;
-  if (versionFamiliesConflict(recording.title, destinationVersionText(hit))) return false;
+  if (!options.sameRelease) {
+    if (versionFamiliesConflict(recording.title, destinationVersionText(hit))) return false;
+    // "Mix"/"Mixed" are compared title to title only (see TITLE_ONLY_FAMILIES).
+    const mixes = (track: Credited) => familiesIn(matchingTitle(track), TITLE_ONLY_FAMILIES);
+    if (!sameFamilies(mixes(recording), mixes(hit))) return false;
+  }
   if (
     recording.duration_ms != null &&
     hit.duration_ms != null &&
@@ -343,10 +441,64 @@ export function destinationMatchesRecording(
   return true;
 }
 
+// Only interpret delimited, recognizable version suffixes. Arbitrary subtitles
+// remain part of the title, and named source versions are never relaxed.
+function releaseTitle(track: Credited): { base: string; detail: string } {
+  const title = matchingTitle(track);
+  const suffix = /^(.*?)(?:\s*[([]([^)[\]]+)[)\]]|\s+[-–—]\s+(.+))$/.exec(title);
+  const detail = suffix?.[2] ?? suffix?.[3] ?? "";
+  if (!suffix || (!titleVersionFamilies(detail).size && !/\bversion\b/i.test(detail))) {
+    return { base: normalizeTitle(title), detail: "" };
+  }
+  return { base: normalizeTitle(suffix[1]), detail: versionTitle(detail) };
+}
+
+function sameReleaseCandidate(source: FuzzySource, hit: TrackHit): boolean {
+  return !!source.album?.trim() && !!hit.album?.trim() &&
+    normalizeText(source.album) === normalizeText(hit.album) &&
+    durationWithinGate(source.duration_ms, hit.duration_ms) &&
+    artistsCompatible(source, hit) &&
+    !!releaseTitle(source).base && releaseTitle(source).base === releaseTitle(hit).base;
+}
+
+/**
+ * Same-release recovery, tried only when ordinary fuzzy acceptance finds
+ * nothing: the source omits a version qualifier ("Homesick") that the one
+ * plausible track on the same release carries ("Homesick (Acoustic)").
+ */
+function pickReleaseContext(source: FuzzySource, candidates: TrackHit[]): FuzzyMatch | null {
+  const sourceTitle = releaseTitle(source);
+  if (sourceTitle.detail && sourceTitle.detail !== "mixed") return null;
+  if (/\b(?:original|studio)\b/i.test(source.title)) return null;
+  const plausible = candidates.filter((hit) => sameReleaseCandidate(source, hit));
+  if (!plausible.length) return null;
+  const first = plausible[0];
+  // Repeated instances of one catalog ID are harmless. Distinct IDs need
+  // agreeing ISRCs and version titles; otherwise this release is ambiguous.
+  if (plausible.some((hit) =>
+    versionTitle(hit.title) !== versionTitle(first.title) ||
+    !((hit.platform === first.platform && hit.id === first.id) ||
+      (hit.isrc && first.isrc && hit.isrc === first.isrc)))) return null;
+  const detail = releaseTitle(first).detail;
+  if (!detail || detail === sourceTitle.detail) return null;
+  // Album names cannot distinguish mastering revisions sharing a release name.
+  if (titleVersionFamilies(first.title).has("remaster")) return null;
+  if (sourceTitle.detail === "mixed" && !titleVersionFamilies(first.title).has("mixed")) return null;
+  return { hit: first, confidence: RELEASE_CONTEXT_CONFIDENCE, method: "release_context" };
+}
+
+export const RELEASE_CONTEXT_CONFIDENCE = 0.75;
+
+export interface FuzzyMatch {
+  hit: TrackHit;
+  confidence: number;
+  method: "fuzzy" | "release_context";
+}
+
 export function pickFuzzyMatch(
   source: FuzzySource,
   candidates: TrackHit[],
-): { hit: TrackHit; confidence: number } | null {
+): FuzzyMatch | null {
   const queryAlbum = source.album?.trim() ?? "";
   const queryLooksCompilation = isCompilationAlbum(queryAlbum);
 
@@ -368,7 +520,7 @@ export function pickFuzzyMatch(
       titleFidelity: titleFidelity(source.title, hit.title),
     });
   }
-  if (accepted.length === 0) return null;
+  if (accepted.length === 0) return pickReleaseContext(source, candidates);
 
   let pool = accepted;
   if (queryAlbum) {
@@ -395,5 +547,5 @@ export function pickFuzzyMatch(
       best = item;
     }
   }
-  return { hit: best.hit, confidence: best.confidence };
+  return { hit: best.hit, confidence: best.confidence, method: "fuzzy" };
 }
